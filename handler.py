@@ -3,6 +3,7 @@ import math
 import os
 import tempfile
 import threading
+import traceback
 from pathlib import Path
 
 import runpod
@@ -15,7 +16,6 @@ DEFAULT_SPEAKER = os.getenv("DEFAULT_SPEAKER", "Mohammed")
 DEFAULT_NUM_STEP = int(os.getenv("DEFAULT_NUM_STEP", "32"))
 DEFAULT_SPEED = float(os.getenv("DEFAULT_SPEED", "1.0"))
 
-# Keep this allowlist aligned with the 19 built-in speakers in VoiceTut-TTS.
 ALLOWED_SPEAKERS = {
     "Ahmed", "Ali", "Hassan", "Karim", "Mahmoud", "Mohammed", "Mostafa",
     "Ramy", "Shaker", "Tareq", "Yehia", "Youssef", "Hadeer", "Hanan",
@@ -24,6 +24,7 @@ ALLOWED_SPEAKERS = {
 
 _model = None
 _model_lock = threading.Lock()
+_inference_lock = threading.Lock()
 
 
 def get_model():
@@ -34,7 +35,10 @@ def get_model():
             if _model is None:
                 print(f"Loading VoiceTut-TTS model: {MODEL_ID}", flush=True)
                 _model = VoiceTutTTS.from_pretrained(MODEL_ID)
-                print("VoiceTut-TTS model loaded successfully", flush=True)
+                print(
+                    f"VoiceTut-TTS loaded; sample_rate={_model.sampling_rate}",
+                    flush=True,
+                )
     return _model
 
 
@@ -71,36 +75,36 @@ def handler(job):
 
     try:
         model = get_model()
-        with tempfile.TemporaryDirectory(prefix="modrek-voice-") as tmp:
-            output_path = Path(tmp) / "speech.wav"
-            model.synthesize(
-                text,
-                speaker=speaker,
-                num_step=steps,
-                speed=speed,
-                output=str(output_path),
-            )
+        # Serialize inference within a worker to avoid overlapping GPU allocations.
+        with _inference_lock:
+            with tempfile.TemporaryDirectory(prefix="modrek-voice-") as tmp:
+                output_path = Path(tmp) / "speech.wav"
+                model.synthesize(
+                    text,
+                    speaker=speaker,
+                    num_step=steps,
+                    speed=speed,
+                    output=str(output_path),
+                )
 
-            if not output_path.is_file():
-                raise RuntimeError("The TTS model did not create an audio file.")
+                if not output_path.is_file():
+                    raise RuntimeError("The TTS model did not create an audio file.")
 
-            audio_bytes = output_path.read_bytes()
-            if not audio_bytes:
-                raise RuntimeError("The TTS model created an empty audio file.")
-            if len(audio_bytes) > MAX_AUDIO_BYTES:
-                return {"error": "audio_too_large", "max_bytes": MAX_AUDIO_BYTES}
+                audio_bytes = output_path.read_bytes()
+                if not audio_bytes:
+                    raise RuntimeError("The TTS model created an empty audio file.")
+                if len(audio_bytes) > MAX_AUDIO_BYTES:
+                    return {"error": "audio_too_large", "max_bytes": MAX_AUDIO_BYTES}
 
         return {
             "audio_base64": base64.b64encode(audio_bytes).decode("ascii"),
             "mime_type": "audio/wav",
-            "sample_rate": 24000,
+            "sample_rate": int(model.sampling_rate),
             "model": MODEL_ID,
             "speaker": speaker,
         }
     except Exception:
-        # Keep internal paths, stack traces, and dependency details out of API responses.
-        print("VoiceTut-TTS inference failed. See worker logs for the internal exception.", flush=True)
-        import traceback
+        print("VoiceTut-TTS inference failed; see worker logs.", flush=True)
         traceback.print_exc()
         return {"error": "speech_generation_failed"}
 
