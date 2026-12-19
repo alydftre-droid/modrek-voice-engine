@@ -9,7 +9,9 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 COPY requirements.txt /app/requirements.txt
 
-RUN python -m pip install --upgrade pip && \
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && \
+    rm -rf /var/lib/apt/lists/* && \
+    python -m pip install --upgrade pip && \
     python -m pip install --no-cache-dir git+https://github.com/k2-fsa/OmniVoice.git && \
     python -m pip install --no-cache-dir -r /app/requirements.txt
 
